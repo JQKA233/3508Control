@@ -44,9 +44,14 @@
 #define UART_RX_BUFFER_SIZE             64U
 #define UART_TX_BUFFER_SIZE             128U
 #define FEEDBACK_PERIOD_MS              50U
+#define COMMAND_PERIOD_MS               10U
+#define OFFLINE_TIMEOUT_MS              200U
 #define C620_GROUP1_STDID               0x200U
 #define C620_GROUP2_STDID               0x1FFU
 #define C620_FEEDBACK_BASE_STDID        0x200U
+#define GROUP1_MASK                     0x01U
+#define GROUP2_MASK                     0x02U
+#define GROUP_ALL_MASK                  (GROUP1_MASK | GROUP2_MASK)
 
 /* USER CODE END PD */
 
@@ -76,7 +81,9 @@ static int16_t target_current_cmd;
 static int16_t motor_current_cmd[M3508_MOTOR_COUNT];
 static MotorFeedback_t motor_feedback[M3508_MOTOR_COUNT];
 static uint32_t last_feedback_tick;
+static uint32_t last_command_tick;
 static uint8_t feedback_dirty;
+static uint8_t pending_group_mask;
 
 /* USER CODE END PV */
 
@@ -87,12 +94,15 @@ static void App_StartPeripherals(void);
 static void UART_StartReceiveIT(void);
 static void HandleSerialByte(uint8_t byte);
 static void ProcessSerialCommand(char *command);
-static void SendMotorCommand(void);
 static void StopAllMotors(void);
 static void SendTargetMotorFeedback(void);
 static void UartPrintf(const char *format, ...);
 static int16_t ClampCurrentCommand(long value);
 static bool ParseInt32(const char *text, long *value);
+static uint8_t GetGroupMaskForMotor(uint8_t motor_id);
+static void ScheduleCommandSend(uint8_t group_mask);
+static void ServiceMotorCommandTx(void);
+static HAL_StatusTypeDef SendMotorCommandGroup(uint32_t std_id, uint8_t start_index);
 
 /* USER CODE END PFP */
 
@@ -189,6 +199,7 @@ static void ProcessSerialCommand(char *command)
     StopAllMotors();
     target_motor_id = (uint8_t)id_value;
     target_current_cmd = 0;
+    ScheduleCommandSend(GROUP_ALL_MASK);
     UartPrintf("OK ID %u\r\n", target_motor_id);
     return;
   }
@@ -204,7 +215,7 @@ static void ProcessSerialCommand(char *command)
     StopAllMotors();
     target_current_cmd = ClampCurrentCommand(current_value);
     motor_current_cmd[target_motor_id - 1U] = target_current_cmd;
-    SendMotorCommand();
+    ScheduleCommandSend(GROUP_ALL_MASK);
     UartPrintf("OK CUR %d ID %u\r\n", target_current_cmd, target_motor_id);
     return;
   }
@@ -222,7 +233,7 @@ static void ProcessSerialCommand(char *command)
     target_motor_id = (uint8_t)id_value;
     target_current_cmd = ClampCurrentCommand(current_value);
     motor_current_cmd[target_motor_id - 1U] = target_current_cmd;
-    SendMotorCommand();
+    ScheduleCommandSend(GROUP_ALL_MASK);
     UartPrintf("OK SET ID %u CUR %d\r\n", target_motor_id, target_current_cmd);
     return;
   }
@@ -250,13 +261,18 @@ static void ProcessSerialCommand(char *command)
   UartPrintf("ERR UNKNOWN_CMD\r\n");
 }
 
-static void SendMotorCommand(void)
+static HAL_StatusTypeDef SendMotorCommandGroup(uint32_t std_id, uint8_t start_index)
 {
   FDCAN_TxHeaderTypeDef tx_header = {0};
   uint8_t tx_data[8] = {0};
   uint8_t index = 0U;
 
-  tx_header.Identifier = C620_GROUP1_STDID;
+  if (HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan1) == 0U)
+  {
+    return HAL_BUSY;
+  }
+
+  tx_header.Identifier = std_id;
   tx_header.IdType = FDCAN_STANDARD_ID;
   tx_header.TxFrameType = FDCAN_DATA_FRAME;
   tx_header.DataLength = FDCAN_DLC_BYTES_8;
@@ -268,34 +284,47 @@ static void SendMotorCommand(void)
 
   for (index = 0U; index < 4U; ++index)
   {
-    tx_data[index * 2U] = (uint8_t)((motor_current_cmd[index] >> 8) & 0xFF);
-    tx_data[index * 2U + 1U] = (uint8_t)(motor_current_cmd[index] & 0xFF);
+    tx_data[index * 2U] = (uint8_t)((motor_current_cmd[start_index + index] >> 8) & 0xFF);
+    tx_data[index * 2U + 1U] = (uint8_t)(motor_current_cmd[start_index + index] & 0xFF);
   }
 
-  if (HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1, &tx_header, tx_data) != HAL_OK)
+  return HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1, &tx_header, tx_data);
+}
+
+static uint8_t GetGroupMaskForMotor(uint8_t motor_id)
+{
+  return (motor_id <= 4U) ? GROUP1_MASK : GROUP2_MASK;
+}
+
+static void ScheduleCommandSend(uint8_t group_mask)
+{
+  pending_group_mask |= group_mask;
+}
+
+static void ServiceMotorCommandTx(void)
+{
+  if ((pending_group_mask & GROUP1_MASK) != 0U)
   {
-    Error_Handler();
+    if (SendMotorCommandGroup(C620_GROUP1_STDID, 0U) == HAL_OK)
+    {
+      pending_group_mask &= (uint8_t)(~GROUP1_MASK);
+    }
+    return;
   }
 
-  tx_header.Identifier = C620_GROUP2_STDID;
-  memset(tx_data, 0, sizeof(tx_data));
-
-  for (index = 4U; index < M3508_MOTOR_COUNT; ++index)
+  if ((pending_group_mask & GROUP2_MASK) != 0U)
   {
-    tx_data[(index - 4U) * 2U] = (uint8_t)((motor_current_cmd[index] >> 8) & 0xFF);
-    tx_data[(index - 4U) * 2U + 1U] = (uint8_t)(motor_current_cmd[index] & 0xFF);
-  }
-
-  if (HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1, &tx_header, tx_data) != HAL_OK)
-  {
-    Error_Handler();
+    if (SendMotorCommandGroup(C620_GROUP2_STDID, 4U) == HAL_OK)
+    {
+      pending_group_mask &= (uint8_t)(~GROUP2_MASK);
+    }
   }
 }
 
 static void StopAllMotors(void)
 {
   memset(motor_current_cmd, 0, sizeof(motor_current_cmd));
-  SendMotorCommand();
+  ScheduleCommandSend(GROUP_ALL_MASK);
 }
 
 static void SendTargetMotorFeedback(void)
@@ -451,6 +480,21 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    if ((HAL_GetTick() - last_command_tick) >= COMMAND_PERIOD_MS)
+    {
+      last_command_tick = HAL_GetTick();
+      ScheduleCommandSend(GetGroupMaskForMotor(target_motor_id));
+    }
+
+    ServiceMotorCommandTx();
+
+    if (motor_feedback[target_motor_id - 1U].online != 0U &&
+        ((HAL_GetTick() - motor_feedback[target_motor_id - 1U].update_tick) >= OFFLINE_TIMEOUT_MS))
+    {
+      motor_feedback[target_motor_id - 1U].online = 0U;
+      feedback_dirty = 1U;
+    }
+
     if ((feedback_dirty != 0U) && ((HAL_GetTick() - last_feedback_tick) >= FEEDBACK_PERIOD_MS))
     {
       feedback_dirty = 0U;
