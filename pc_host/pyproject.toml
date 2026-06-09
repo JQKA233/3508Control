@@ -1,0 +1,13 @@
+[project]
+name = "m3508-pc-host"
+version = "0.1.0"
+description = "PyQt host tool for STM32 + DJI C620/M3508 serial debugging"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "PyQt5>=5.15,<6",
+    "pyserial>=3.5,<4",
+]
+
+[tool.uv]
+package = false
