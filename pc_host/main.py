@@ -38,16 +38,24 @@ PORT_REFRESH_MS = 1500
 GET_INTERVAL_MS = 300
 CURRENT_MIN = -16384
 CURRENT_MAX = 16384
+SPEED_MIN = -10000
+SPEED_MAX = 10000
 
 
 @dataclass
 class Feedback:
     motor_id: int
+    mode: str = "CUR"
+    target_rpm: Optional[int] = None
+    target_current: Optional[int] = None
     ecd: Optional[int] = None
     rpm: Optional[int] = None
     current: Optional[int] = None
     temperature: Optional[int] = None
     tick: Optional[int] = None
+    kp: Optional[float] = None
+    ki: Optional[float] = None
+    kd: Optional[float] = None
     online: bool = False
 
 
@@ -129,6 +137,22 @@ class MainWindow(QMainWindow):
         self.current_spin.setRange(CURRENT_MIN, CURRENT_MAX)
         self.current_spin.setSingleStep(100)
 
+        self.speed_spin = QSpinBox()
+        self.speed_spin.setRange(SPEED_MIN, SPEED_MAX)
+        self.speed_spin.setSingleStep(50)
+
+        self.kp_box = QTextEdit()
+        self.kp_box.setFixedHeight(34)
+        self.kp_box.setPlainText("6.0")
+
+        self.ki_box = QTextEdit()
+        self.ki_box.setFixedHeight(34)
+        self.ki_box.setPlainText("0.2")
+
+        self.kd_box = QTextEdit()
+        self.kd_box.setFixedHeight(34)
+        self.kd_box.setPlainText("0.0")
+
         self.current_slider = QSlider(Qt.Horizontal)
         self.current_slider.setRange(CURRENT_MIN, CURRENT_MAX)
         self.current_slider.setSingleStep(100)
@@ -136,6 +160,8 @@ class MainWindow(QMainWindow):
         self.current_slider.setValue(0)
 
         self.apply_button = QPushButton("发送 SET")
+        self.speed_button = QPushButton("发送 SPD")
+        self.pid_button = QPushButton("发送 PID")
         self.stop_button = QPushButton("STOP")
         self.get_button = QPushButton("GET")
         self.help_button = QPushButton("HELP")
@@ -147,13 +173,23 @@ class MainWindow(QMainWindow):
         control_layout.addWidget(self.id_spin, 0, 1)
         control_layout.addWidget(QLabel("目标电流"), 1, 0)
         control_layout.addWidget(self.current_spin, 1, 1)
-        control_layout.addWidget(self.current_slider, 2, 0, 1, 3)
-        control_layout.addWidget(self.apply_button, 3, 0)
-        control_layout.addWidget(self.zero_button, 3, 1)
-        control_layout.addWidget(self.stop_button, 3, 2)
-        control_layout.addWidget(self.get_button, 4, 0)
-        control_layout.addWidget(self.help_button, 4, 1)
-        control_layout.addWidget(self.auto_get_checkbox, 4, 2)
+        control_layout.addWidget(QLabel("目标转速 RPM"), 2, 0)
+        control_layout.addWidget(self.speed_spin, 2, 1)
+        control_layout.addWidget(self.current_slider, 3, 0, 1, 3)
+        control_layout.addWidget(QLabel("Kp"), 4, 0)
+        control_layout.addWidget(self.kp_box, 4, 1)
+        control_layout.addWidget(QLabel("Ki"), 5, 0)
+        control_layout.addWidget(self.ki_box, 5, 1)
+        control_layout.addWidget(QLabel("Kd"), 6, 0)
+        control_layout.addWidget(self.kd_box, 6, 1)
+        control_layout.addWidget(self.apply_button, 7, 0)
+        control_layout.addWidget(self.speed_button, 7, 1)
+        control_layout.addWidget(self.pid_button, 7, 2)
+        control_layout.addWidget(self.zero_button, 8, 0)
+        control_layout.addWidget(self.stop_button, 8, 1)
+        control_layout.addWidget(self.get_button, 8, 2)
+        control_layout.addWidget(self.help_button, 9, 0)
+        control_layout.addWidget(self.auto_get_checkbox, 9, 1)
         left_column.addWidget(control_group)
 
         feedback_group = QGroupBox("反馈")
@@ -162,19 +198,27 @@ class MainWindow(QMainWindow):
 
         self.feedback_id_label = QLabel("1")
         self.feedback_online_label = QLabel("OFFLINE")
+        self.feedback_mode_label = QLabel("-")
+        self.feedback_target_rpm_label = QLabel("-")
+        self.feedback_target_current_label = QLabel("-")
         self.feedback_ecd_label = QLabel("-")
         self.feedback_rpm_label = QLabel("-")
         self.feedback_current_label = QLabel("-")
         self.feedback_temp_label = QLabel("-")
         self.feedback_tick_label = QLabel("-")
+        self.feedback_pid_label = QLabel("-")
 
         feedback_layout.addRow("目标 ID", self.feedback_id_label)
         feedback_layout.addRow("在线状态", self.feedback_online_label)
+        feedback_layout.addRow("控制模式", self.feedback_mode_label)
+        feedback_layout.addRow("目标转速", self.feedback_target_rpm_label)
+        feedback_layout.addRow("目标电流", self.feedback_target_current_label)
         feedback_layout.addRow("编码器", self.feedback_ecd_label)
         feedback_layout.addRow("转速 RPM", self.feedback_rpm_label)
         feedback_layout.addRow("反馈电流", self.feedback_current_label)
         feedback_layout.addRow("温度", self.feedback_temp_label)
         feedback_layout.addRow("时间戳 Tick", self.feedback_tick_label)
+        feedback_layout.addRow("PID", self.feedback_pid_label)
         right_column.addWidget(feedback_group)
 
         quick_group = QGroupBox("快捷命令")
@@ -278,6 +322,8 @@ class MainWindow(QMainWindow):
         self.connect_button.clicked.connect(self.connect_serial)
         self.disconnect_button.clicked.connect(self.disconnect_serial)
         self.apply_button.clicked.connect(self.send_set_command)
+        self.speed_button.clicked.connect(self.send_speed_command)
+        self.pid_button.clicked.connect(self.send_pid_command)
         self.zero_button.clicked.connect(self.zero_current)
         self.stop_button.clicked.connect(lambda: self.send_command("STOP"))
         self.get_button.clicked.connect(lambda: self.send_command("GET"))
@@ -420,6 +466,22 @@ class MainWindow(QMainWindow):
         current = self.current_spin.value()
         self.send_command(f"SET {motor_id} {current}")
 
+    def send_speed_command(self) -> None:
+        motor_id = self.id_spin.value()
+        speed = self.speed_spin.value()
+        self.send_command(f"SPD {motor_id} {speed}")
+
+    def send_pid_command(self) -> None:
+        kp = self.kp_box.toPlainText().strip()
+        ki = self.ki_box.toPlainText().strip()
+        kd = self.kd_box.toPlainText().strip()
+
+        if not kp or not ki or not kd:
+            QMessageBox.warning(self, "PID 参数无效", "请填写完整的 Kp / Ki / Kd。")
+            return
+
+        self.send_command(f"PID {kp} {ki} {kd}")
+
     def zero_current(self) -> None:
         self.current_spin.setValue(0)
         self.send_set_command()
@@ -481,6 +543,22 @@ class MainWindow(QMainWindow):
                 self.update_feedback_target(motor_id)
             return
 
+        if line.startswith("OK SPD ID "):
+            match = re.search(r"OK SPD ID (\d+) RPM (-?\d+)", line)
+            if match:
+                self.id_spin.setValue(int(match.group(1)))
+                self.speed_spin.setValue(int(match.group(2)))
+                self.update_feedback_target(int(match.group(1)))
+            return
+
+        if line.startswith("OK PID "):
+            match = re.search(r"OK PID KP ([\d.\-]+) KI ([\d.\-]+) KD ([\d.\-]+)", line)
+            if match:
+                self.kp_box.setPlainText(match.group(1))
+                self.ki_box.setPlainText(match.group(2))
+                self.kd_box.setPlainText(match.group(3))
+            return
+
         if line.startswith("OK CUR "):
             match = re.search(r"OK CUR (-?\d+) ID (\d+)", line)
             if match:
@@ -501,7 +579,7 @@ class MainWindow(QMainWindow):
             return
 
         match = re.fullmatch(
-            r"FB ID (\d+) ECD (\d+) RPM (-?\d+) CUR (-?\d+) TEMP (\d+) TICK (\d+)",
+            r"FB ID (\d+) MODE (\w+) TRPM (-?\d+) TCUR (-?\d+) ECD (\d+) RPM (-?\d+) CUR (-?\d+) TEMP (\d+) TICK (\d+) KP ([\d\.\-]+) KI ([\d\.\-]+) KD ([\d\.\-]+)",
             line,
         )
         if not match:
@@ -509,11 +587,17 @@ class MainWindow(QMainWindow):
 
         self.current_feedback = Feedback(
             motor_id=int(match.group(1)),
-            ecd=int(match.group(2)),
-            rpm=int(match.group(3)),
-            current=int(match.group(4)),
-            temperature=int(match.group(5)),
-            tick=int(match.group(6)),
+            mode=match.group(2),
+            target_rpm=int(match.group(3)),
+            target_current=int(match.group(4)),
+            ecd=int(match.group(5)),
+            rpm=int(match.group(6)),
+            current=int(match.group(7)),
+            temperature=int(match.group(8)),
+            tick=int(match.group(9)),
+            kp=float(match.group(10)),
+            ki=float(match.group(11)),
+            kd=float(match.group(12)),
             online=True,
         )
         self.update_feedback_view()
@@ -528,11 +612,17 @@ class MainWindow(QMainWindow):
         self.feedback_online_label.setStyleSheet(
             f"color: {QColor('#0a7b40').name() if fb.online else QColor('#9b1c31').name()}; font-weight: 700;"
         )
+        self.feedback_mode_label.setText(fb.mode)
+        self.feedback_target_rpm_label.setText("-" if fb.target_rpm is None else str(fb.target_rpm))
+        self.feedback_target_current_label.setText("-" if fb.target_current is None else str(fb.target_current))
         self.feedback_ecd_label.setText("-" if fb.ecd is None else str(fb.ecd))
         self.feedback_rpm_label.setText("-" if fb.rpm is None else str(fb.rpm))
         self.feedback_current_label.setText("-" if fb.current is None else str(fb.current))
         self.feedback_temp_label.setText("-" if fb.temperature is None else str(fb.temperature))
         self.feedback_tick_label.setText("-" if fb.tick is None else str(fb.tick))
+        self.feedback_pid_label.setText(
+            "-" if fb.kp is None else f"Kp={fb.kp:.3f} Ki={fb.ki:.3f} Kd={fb.kd:.3f}"
+        )
 
     def set_target_id(self, motor_id: int) -> None:
         self.id_spin.setValue(motor_id)

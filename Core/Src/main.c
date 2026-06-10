@@ -26,6 +26,7 @@
 /* USER CODE BEGIN Includes */
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -46,6 +47,10 @@
 #define FEEDBACK_PERIOD_MS              50U
 #define COMMAND_PERIOD_MS               10U
 #define OFFLINE_TIMEOUT_MS              200U
+#define SPEED_PID_DT_S                  0.01f
+#define SPEED_INTEGRAL_LIMIT            12000.0f
+#define SPEED_TARGET_MIN_RPM            (-10000)
+#define SPEED_TARGET_MAX_RPM            10000
 #define C620_GROUP1_STDID               0x200U
 #define C620_GROUP2_STDID               0x1FFU
 #define C620_FEEDBACK_BASE_STDID        0x200U
@@ -73,13 +78,31 @@ typedef struct
   uint32_t update_tick;
 } MotorFeedback_t;
 
+typedef struct
+{
+  float kp;
+  float ki;
+  float kd;
+  float integral;
+  float prev_error;
+} SpeedPid_t;
+
+typedef enum
+{
+  CONTROL_MODE_CURRENT = 0,
+  CONTROL_MODE_SPEED = 1
+} ControlMode_t;
+
 static volatile uint8_t uart_rx_byte;
 static char uart_rx_buffer[UART_RX_BUFFER_SIZE];
 static uint8_t uart_rx_index;
 static uint8_t target_motor_id = 1U;
 static int16_t target_current_cmd;
+static int16_t target_speed_rpm;
 static int16_t motor_current_cmd[M3508_MOTOR_COUNT];
 static MotorFeedback_t motor_feedback[M3508_MOTOR_COUNT];
+static SpeedPid_t speed_pid = {.kp = 6.0f, .ki = 0.2f, .kd = 0.0f};
+static ControlMode_t control_mode = CONTROL_MODE_CURRENT;
 static uint32_t last_feedback_tick;
 static uint32_t last_command_tick;
 static uint8_t feedback_dirty;
@@ -96,13 +119,17 @@ static void HandleSerialByte(uint8_t byte);
 static void ProcessSerialCommand(char *command);
 static void StopAllMotors(void);
 static void SendTargetMotorFeedback(void);
+static void SendPidStatus(void);
 static void UartPrintf(const char *format, ...);
 static int16_t ClampCurrentCommand(long value);
+static int16_t ClampSpeedTarget(long value);
 static bool ParseInt32(const char *text, long *value);
 static uint8_t GetGroupMaskForMotor(uint8_t motor_id);
 static void ScheduleCommandSend(uint8_t group_mask);
 static void ServiceMotorCommandTx(void);
 static HAL_StatusTypeDef SendMotorCommandGroup(uint32_t std_id, uint8_t start_index);
+static void ResetSpeedPidState(void);
+static void UpdateSpeedClosedLoop(void);
 
 /* USER CODE END PFP */
 
@@ -182,6 +209,10 @@ static void ProcessSerialCommand(char *command)
 {
   long id_value = 0;
   long current_value = 0;
+  long speed_value = 0;
+  float kp = 0.0f;
+  float ki = 0.0f;
+  float kd = 0.0f;
 
   while (*command == ' ')
   {
@@ -199,6 +230,9 @@ static void ProcessSerialCommand(char *command)
     StopAllMotors();
     target_motor_id = (uint8_t)id_value;
     target_current_cmd = 0;
+    target_speed_rpm = 0;
+    control_mode = CONTROL_MODE_CURRENT;
+    ResetSpeedPidState();
     ScheduleCommandSend(GROUP_ALL_MASK);
     UartPrintf("OK ID %u\r\n", target_motor_id);
     return;
@@ -214,6 +248,9 @@ static void ProcessSerialCommand(char *command)
 
     StopAllMotors();
     target_current_cmd = ClampCurrentCommand(current_value);
+    target_speed_rpm = 0;
+    control_mode = CONTROL_MODE_CURRENT;
+    ResetSpeedPidState();
     motor_current_cmd[target_motor_id - 1U] = target_current_cmd;
     ScheduleCommandSend(GROUP_ALL_MASK);
     UartPrintf("OK CUR %d ID %u\r\n", target_current_cmd, target_motor_id);
@@ -232,15 +269,73 @@ static void ProcessSerialCommand(char *command)
     StopAllMotors();
     target_motor_id = (uint8_t)id_value;
     target_current_cmd = ClampCurrentCommand(current_value);
+    target_speed_rpm = 0;
+    control_mode = CONTROL_MODE_CURRENT;
+    ResetSpeedPidState();
     motor_current_cmd[target_motor_id - 1U] = target_current_cmd;
     ScheduleCommandSend(GROUP_ALL_MASK);
     UartPrintf("OK SET ID %u CUR %d\r\n", target_motor_id, target_current_cmd);
     return;
   }
 
+  if (strncmp(command, "SPD ", 4U) == 0)
+  {
+    if ((sscanf(command + 4, "%ld %ld", &id_value, &speed_value) != 2) ||
+        (id_value < 1L) || (id_value > 8L))
+    {
+      UartPrintf("ERR BAD_SPD\r\n");
+      return;
+    }
+
+    StopAllMotors();
+    target_motor_id = (uint8_t)id_value;
+    target_speed_rpm = ClampSpeedTarget(speed_value);
+    target_current_cmd = 0;
+    control_mode = CONTROL_MODE_SPEED;
+    ResetSpeedPidState();
+    UartPrintf("OK SPD ID %u RPM %d\r\n", target_motor_id, target_speed_rpm);
+    return;
+  }
+
+  if (strncmp(command, "PID ", 4U) == 0)
+  {
+    if (sscanf(command + 4, "%f %f %f", &kp, &ki, &kd) != 3)
+    {
+      UartPrintf("ERR BAD_PID\r\n");
+      return;
+    }
+
+    speed_pid.kp = kp;
+    speed_pid.ki = ki;
+    speed_pid.kd = kd;
+    ResetSpeedPidState();
+    SendPidStatus();
+    return;
+  }
+
+  if (strcmp(command, "MODE CUR") == 0)
+  {
+    control_mode = CONTROL_MODE_CURRENT;
+    target_speed_rpm = 0;
+    ResetSpeedPidState();
+    UartPrintf("OK MODE CUR\r\n");
+    return;
+  }
+
+  if (strcmp(command, "MODE SPD") == 0)
+  {
+    control_mode = CONTROL_MODE_SPEED;
+    ResetSpeedPidState();
+    UartPrintf("OK MODE SPD\r\n");
+    return;
+  }
+
   if (strcmp(command, "STOP") == 0)
   {
     target_current_cmd = 0;
+    target_speed_rpm = 0;
+    control_mode = CONTROL_MODE_CURRENT;
+    ResetSpeedPidState();
     StopAllMotors();
     UartPrintf("OK STOP\r\n");
     return;
@@ -254,7 +349,7 @@ static void ProcessSerialCommand(char *command)
 
   if (strcmp(command, "HELP") == 0)
   {
-    UartPrintf("CMDS: ID n | CUR x | SET n x | STOP | GET | HELP\r\n");
+    UartPrintf("CMDS: ID n | CUR x | SET n x | SPD n rpm | PID kp ki kd | MODE CUR|SPD | STOP | GET | HELP\r\n");
     return;
   }
 
@@ -337,13 +432,19 @@ static void SendTargetMotorFeedback(void)
     return;
   }
 
-  UartPrintf("FB ID %u ECD %u RPM %d CUR %d TEMP %u TICK %lu\r\n",
+  UartPrintf("FB ID %u MODE %s TRPM %d TCUR %d ECD %u RPM %d CUR %d TEMP %u TICK %lu KP %.3f KI %.3f KD %.3f\r\n",
              target_motor_id,
+             (control_mode == CONTROL_MODE_SPEED) ? "SPD" : "CUR",
+             target_speed_rpm,
+             target_current_cmd,
              feedback.ecd,
              feedback.speed_rpm,
              feedback.given_current,
              feedback.temperature,
-             feedback.update_tick);
+             feedback.update_tick,
+             (double)speed_pid.kp,
+             (double)speed_pid.ki,
+             (double)speed_pid.kd);
 }
 
 static void UartPrintf(const char *format, ...)
@@ -384,9 +485,77 @@ static int16_t ClampCurrentCommand(long value)
   return (int16_t)value;
 }
 
+static int16_t ClampSpeedTarget(long value)
+{
+  if (value < SPEED_TARGET_MIN_RPM)
+  {
+    return SPEED_TARGET_MIN_RPM;
+  }
+
+  if (value > SPEED_TARGET_MAX_RPM)
+  {
+    return SPEED_TARGET_MAX_RPM;
+  }
+
+  return (int16_t)value;
+}
+
 static bool ParseInt32(const char *text, long *value)
 {
   return (sscanf(text, "%ld", value) == 1);
+}
+
+static void ResetSpeedPidState(void)
+{
+  speed_pid.integral = 0.0f;
+  speed_pid.prev_error = 0.0f;
+}
+
+static void UpdateSpeedClosedLoop(void)
+{
+  float error = 0.0f;
+  float derivative = 0.0f;
+  float output = 0.0f;
+  MotorFeedback_t *feedback = &motor_feedback[target_motor_id - 1U];
+
+  if (control_mode != CONTROL_MODE_SPEED)
+  {
+    return;
+  }
+
+  if (feedback->online == 0U)
+  {
+    target_current_cmd = 0;
+    motor_current_cmd[target_motor_id - 1U] = 0;
+    return;
+  }
+
+  error = (float)target_speed_rpm - (float)feedback->speed_rpm;
+  speed_pid.integral += error * SPEED_PID_DT_S;
+
+  if (speed_pid.integral > SPEED_INTEGRAL_LIMIT)
+  {
+    speed_pid.integral = SPEED_INTEGRAL_LIMIT;
+  }
+  else if (speed_pid.integral < -SPEED_INTEGRAL_LIMIT)
+  {
+    speed_pid.integral = -SPEED_INTEGRAL_LIMIT;
+  }
+
+  derivative = (error - speed_pid.prev_error) / SPEED_PID_DT_S;
+  output = (speed_pid.kp * error) + (speed_pid.ki * speed_pid.integral) + (speed_pid.kd * derivative);
+  speed_pid.prev_error = error;
+
+  target_current_cmd = ClampCurrentCommand((long)output);
+  motor_current_cmd[target_motor_id - 1U] = target_current_cmd;
+}
+
+static void SendPidStatus(void)
+{
+  UartPrintf("OK PID KP %.3f KI %.3f KD %.3f\r\n",
+             (double)speed_pid.kp,
+             (double)speed_pid.ki,
+             (double)speed_pid.kd);
 }
 
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
@@ -483,6 +652,7 @@ int main(void)
     if ((HAL_GetTick() - last_command_tick) >= COMMAND_PERIOD_MS)
     {
       last_command_tick = HAL_GetTick();
+      UpdateSpeedClosedLoop();
       ScheduleCommandSend(GetGroupMaskForMotor(target_motor_id));
     }
 
